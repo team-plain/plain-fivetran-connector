@@ -1,0 +1,6 @@
+{
+  "autoReview": ["open", "push"],
+  "autoApprove": {
+    "enabled": false
+  }
+}

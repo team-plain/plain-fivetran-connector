@@ -1,0 +1,9 @@
+[project]
+name = "plain-fivetran-connector"
+version = "1.0.0"
+description = "Syncs threads, customers, accounts and users from a Plain workspace through Plain's GraphQL API."
+# The connector needs only `requests` and the Connector SDK, which Fivetran provides.
+dependencies = []
+
+[tool.package-metadata]
+python_version = "3.14"

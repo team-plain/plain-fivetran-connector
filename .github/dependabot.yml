@@ -1,0 +1,16 @@
+---
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: weekly
+      time: "10:30"
+      timezone: "Europe/London"
+    groups:
+      gha-deps:
+        patterns:
+          - "*"
