@@ -16,6 +16,12 @@ Every release lists any schema changes and any action you need to take. Each che
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-07
+
+Documentation only. Existing connections do not need to redeploy.
+
+The [README](README.md) now focuses on setup and upgrades. The [operations guide](docs/operations.md) covers sync behavior, data cleanup, IP allowlisting and key rotation.
+
 ## [2.0.0] - 2026-12-07
 
 Adds thread timelines, thread labels and workflow runs. This is a major release because the API key needs two new permissions, `timeline:read` and `workflowRule:read`, and without either every sync fails.
