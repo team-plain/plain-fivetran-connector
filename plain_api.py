@@ -11,7 +11,7 @@ from fivetran_connector_sdk import Logging as log
 
 import queries
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 
 DEFAULT_REGION = "uk"
