@@ -1,0 +1,2 @@
+# Smoke test only. Fivetran doesn't install this file, so nothing here reaches a deployed connector.
+fivetran-connector-sdk==3.1.3
