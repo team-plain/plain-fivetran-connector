@@ -1,4 +1,5 @@
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -9,7 +10,13 @@ from fivetran_connector_sdk import Logging as log
 from fivetran_connector_sdk import Operations as op
 
 import queries
-from plain_api import Client, PermissionDeniedError, PlainApiError, paginate
+from plain_api import (
+    Client,
+    Permission,
+    PermissionDeniedError,
+    PlainApiError,
+    paginate,
+)
 
 
 @dataclass(frozen=True)
@@ -359,6 +366,21 @@ def run_window(
 # `started_at` is kept only while a historical sync is open, so a table added by a
 # later release gets a historical sync of its own that starts from a fresh time.
 
+ReadMore = Callable[[Client, dict[str, Any], datetime | None], Iterator[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class NestedTable:
+    """A table whose rows arrive on another table's nodes, such as thread events."""
+
+    table: Table
+    to_rows: Callable[[dict[str, Any]], list[dict[str, Any]]]
+    # Primary keys of nested rows the node shows were removed, to soft delete.
+    to_deletes: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None
+    # On when the rows come from the node's paged entries, so each page `read_more`
+    # yields adds rows. Off when they come from the node itself and are written once.
+    paged: bool = False
+
 
 @dataclass(frozen=True)
 class TableSpec:
@@ -370,7 +392,7 @@ class TableSpec:
     table: Table
     query: str
     to_row: Callable[[dict[str, Any]], dict[str, Any]]
-    permission: str
+    permission: Permission
     page_size: int
     # Names of the windows that keep this table current, such as its own and its
     # deletes. Each starts at `started_at` once every table has been read.
@@ -387,10 +409,28 @@ class TableSpec:
     # is saved, so an interrupted read starts again, which upserts make harmless.
     resumable: bool = True
     reconcile_every: timedelta | None = None
+    # Soft deletes, once a sync ends well, the rows a reconciliation did not read, for
+    # tables whose deletions Plain can stop listing.
+    reconcile_deletes: bool = False
+    # Upserted with each node, wherever the node is read.
+    nested: tuple[NestedTable, ...] = ()
+    # Yields the node again with each page of nested entries its own page left out:
+    # those since the given time, or all when it is None. Each page is written before
+    # the next is read, and before the node's page is checkpointed, so a resumed read
+    # reads the whole node again.
+    read_more: ReadMore | None = None
+    # Sent with every read of the table, for arguments of fields inside its nodes.
+    variables: dict[str, Any] = field(default_factory=dict)
 
     @property
     def reconciliation_name(self) -> str:
         return f"{self.table.name}_reconciliation"
+
+    @property
+    def historical_name(self) -> str:
+        # Names what a historical read covers, so a release that nests a new table
+        # reads this one again to fill it, and never resumes a cursor saved without it.
+        return "+".join([self.table.name, *(n.table.name for n in self.nested)])
 
 
 def run_historical_sync(
@@ -407,8 +447,11 @@ def run_historical_sync(
     the last checkpoint, and upserts make the repeat harmless.
     """
     progress = state.historical_sync
-    pending = [spec for spec in tables if not progress.is_done(spec.table.name)]
-    unread = {spec.table.name for spec in pending}
+    pending = [spec for spec in tables if not progress.is_done(spec.historical_name)]
+    # Tables no earlier historical sync wrote, so this read is their first.
+    fresh = {
+        spec.table.name for spec in pending if spec.table.name not in state.windows
+    }
     if progress.started_at is None:
         if not pending:
             return
@@ -423,12 +466,13 @@ def run_historical_sync(
     # only these windows were left to start.
     for spec in tables:
         for name in spec.windows:
-            # A table read in an earlier historical sync can have changed since, in ways
-            # only an extra window finds, such as a deletion, and `started_at` may be
-            # later than that read.
-            late = name != spec.table.name and spec.table.name not in unread
+            # A table an earlier historical sync wrote can have changed since in ways
+            # only an extra window finds, such as a deletion, which reading it again
+            # does not undo. `started_at` may be later than that change.
+            late = name != spec.table.name and spec.table.name not in fresh
             state.windows.setdefault(name, Window(EARLIEST if late else started_at))
-        if spec.reconcile_every is not None:
+        # Only a table this historical sync read counts as reconciled at its start.
+        if spec.reconcile_every is not None and spec in pending:
             state.windows.setdefault(spec.reconciliation_name, Window(started_at))
     progress.started_at = None
     save()
@@ -441,12 +485,13 @@ def _read_table(
     save: Checkpointer,
 ) -> None:
     name = spec.table.name
-    variables: dict[str, Any] = {"after": progress.cursor(name)}
+    key = spec.historical_name
+    variables: dict[str, Any] = {**spec.variables, "after": progress.cursor(key)}
     if spec.sort_by is not None:
         variables["sortBy"] = spec.sort_by
     if spec.filters is not None:
         variables["filters"] = spec.filters
-    count = 0
+    written: Counter[str] = Counter()
     for nodes, cursor in paginate(
         client,
         spec.query,
@@ -455,16 +500,55 @@ def _read_table(
         spec.page_size,
         permission=spec.permission,
     ):
-        for node in nodes:
-            op.upsert(name, spec.to_row(node))
-        count += len(nodes)
+        written.update(upsert_nodes(client, spec, nodes, None))
         # An empty page has no cursor; keep the last one so a resume does not restart.
         if spec.resumable and cursor is not None:
-            progress.record_cursor(name, cursor)
+            progress.record_cursor(key, cursor)
         save.after_page()
-    progress.mark_done(name)
+    progress.mark_done(key)
     save()
-    log.info(f"{name}: {count} rows")
+    log.info(f"{name}: {row_counts(spec, written)}")
+
+
+def upsert_nodes(
+    client: Client,
+    spec: TableSpec,
+    nodes: list[dict[str, Any]],
+    since: datetime | None,
+) -> Counter[str]:
+    """Upsert each node and its nested rows, and count the rows written per table.
+
+    A node's further pages are written as they arrive, so memory holds one of them at
+    a time however long the node's history is.
+    """
+    written = Counter({spec.table.name: len(nodes)})
+    for node in nodes:
+        op.upsert(spec.table.name, spec.to_row(node))
+        _upsert_nested(spec, node, written, more=False)
+        if spec.read_more is not None:
+            for part in spec.read_more(client, node, since):
+                _upsert_nested(spec, part, written, more=True)
+    return written
+
+
+def _upsert_nested(
+    spec: TableSpec, node: dict[str, Any], written: Counter[str], *, more: bool
+) -> None:
+    for nested in spec.nested:
+        if nested.paged or not more:
+            rows = nested.to_rows(node)
+            for row in rows:
+                op.upsert(nested.table.name, row)
+            written[nested.table.name] += len(rows)
+        if nested.to_deletes is not None:
+            for keys in nested.to_deletes(node):
+                op.delete(nested.table.name, keys)
+
+
+def row_counts(spec: TableSpec, written: Counter[str]) -> str:
+    counts = [f"{written[spec.table.name]} rows"]
+    counts += [f"{written[n.table.name]} {n.table.name} rows" for n in spec.nested]
+    return ", ".join(counts)
 
 
 def run_updated_windows(
@@ -502,9 +586,21 @@ def _reconcile_if_due(
     if last is not None and now - last.synced_to < spec.reconcile_every:
         return
     # Keep the previous date until the final page. A failed scan replays from page one.
+    if spec.reconcile_deletes:
+        # Deferred, so it applies only when the sync ends well. A failed sync passes it
+        # on, and the next sync replaces it, since the date above has not moved.
+        op.truncate(spec.table.name, deferred=True)
     for nodes, _ in _fetch_updated(client, spec, {}, None):
-        _upsert(spec, name, nodes)
+        _upsert(client, spec, name, None, nodes)
         save.after_page()
+    if spec.reconcile_deletes:
+        # The scan pages by name, so a row renamed past the cursor goes unread. A
+        # rename moves `updatedAt`, so reading those rows again keeps them live.
+        since = (now - OVERLAP).replace(microsecond=0)
+        changed = {"updatedAt": {"after": format_time(since)}}
+        for nodes, _ in _fetch_updated(client, spec, changed, None):
+            _upsert(client, spec, name, None, nodes)
+            save.after_page()
     state.windows[name] = Window(now)
     save()
 
@@ -523,10 +619,15 @@ def _run(
         lambda start, end, after: _fetch_updated(
             client, spec, select(start, end), after
         ),
-        partial(_upsert, spec, name),
+        lambda nodes: _upsert(client, spec, name, _opened_at(window), nodes),
         save,
         now=now,
     )
+
+
+def _opened_at(window: Window) -> datetime | None:
+    # Nodes are written while the window is open, so this is the start it read from.
+    return window.open.start if window.open is not None else None
 
 
 def _updated_at(start: datetime, end: datetime) -> dict[str, Any]:
@@ -540,6 +641,7 @@ def _fetch_updated(
     after: str | None,
 ) -> Iterator[Page]:
     variables: dict[str, Any] = {
+        **spec.variables,
         "after": after,
         "filters": {**(spec.filters or {}), **filters},
     }
@@ -556,10 +658,15 @@ def _fetch_updated(
         yield nodes, cursor if spec.resumable else None
 
 
-def _upsert(spec: TableSpec, window: str, nodes: list[dict[str, Any]]) -> None:
-    for node in nodes:
-        op.upsert(spec.table.name, spec.to_row(node))
-    log.info(f"{window}: {len(nodes)} rows updated")
+def _upsert(
+    client: Client,
+    spec: TableSpec,
+    window: str,
+    since: datetime | None,
+    nodes: list[dict[str, Any]],
+) -> None:
+    written = upsert_nodes(client, spec, nodes, since)
+    log.info(f"{window}: {row_counts(spec, written)} updated")
 
 
 # Soft delete the rows Plain has deleted, reading its lists of deletions in windows

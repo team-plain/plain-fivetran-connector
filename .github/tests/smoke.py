@@ -55,6 +55,7 @@ def sync_workspace(project: Path, *, deleted: bool) -> None:
                 queries.THREADS: ("threads", []),
                 queries.DELETED_CUSTOMERS: ("deletedCustomers", []),
                 queries.DELETED_THREADS: ("deletedThreads", []),
+                queries.WORKFLOW_EXECUTIONS: ("workflowExecutionsForWorkspace", []),
             }[query]
         return {
             field: {

@@ -1,7 +1,9 @@
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from fivetran_connector_sdk import ConfigurationForm, Connector, Test, form_field
@@ -23,16 +25,20 @@ from sync import (
     DELETED_THREADS,
     Checkpointer,
     DeletedFeed,
+    NestedTable,
+    Page,
     State,
     StateError,
     Table,
     TableSpec,
     check_readable,
     datetime_filter,
+    ensure_window,
     format_time,
     run_delete_windows,
     run_historical_sync,
     run_updated_windows,
+    run_window,
     sync_deleted_accounts,
 )
 
@@ -86,6 +92,34 @@ THREADS = Table(
     },
 )
 
+# `entry` holds the fields of the entry's type, named as in Plain's API.
+THREAD_EVENTS = Table(
+    "thread_events",
+    ("id",),
+    {
+        "id": STRING,
+        "thread_id": STRING,
+        "customer_id": STRING,
+        "occurred_at": UTC_DATETIME,
+        "entry_type": STRING,
+        "actor_type": STRING,
+        "actor_id": STRING,
+        "entry": JSON,
+    },
+)
+
+THREAD_LABELS = Table(
+    "thread_labels",
+    ("thread_id", "label_type_id"),
+    {
+        "thread_id": STRING,
+        "label_type_id": STRING,
+        "label_type_name": STRING,
+        "label_id": STRING,
+        "added_at": UTC_DATETIME,
+    },
+)
+
 CUSTOMERS = Table(
     "customers",
     ("id",),
@@ -113,6 +147,26 @@ ACCOUNTS = Table(
     },
 )
 
+# Only finished runs, so `completed_at` is set on every row.
+WORKFLOW_EXECUTIONS = Table(
+    "workflow_executions",
+    ("id",),
+    {
+        "id": STRING,
+        "workflow_id": STRING,
+        "triggered_by": STRING,
+        "execution_status": STRING,
+        "error_message": STRING,
+        "started_at": UTC_DATETIME,
+        "completed_at": UTC_DATETIME,
+        "execution_duration_ms": INT,
+        "entity_type": STRING,
+        "entity_id": STRING,
+        "manually_triggered_by_type": STRING,
+        "manually_triggered_by_id": STRING,
+    },
+)
+
 USERS = Table(
     "users",
     ("id",),
@@ -124,7 +178,15 @@ USERS = Table(
     },
 )
 
-TABLES = (THREADS, CUSTOMERS, ACCOUNTS, USERS)
+TABLES = (
+    THREADS,
+    THREAD_EVENTS,
+    THREAD_LABELS,
+    CUSTOMERS,
+    ACCOUNTS,
+    WORKFLOW_EXECUTIONS,
+    USERS,
+)
 
 
 def fivetran_schema() -> list[dict[str, object]]:
@@ -218,11 +280,137 @@ def _message_time(info: dict[str, dict[str, str]] | None) -> str | None:
 
 
 def _sla_status(detail: dict[str, str] | None) -> str | None:
-    """Name the union member as the enum value it stands for, e.g. IMMINENT_BREACH."""
     if detail is None:
         return None
-    name = detail["__typename"].removeprefix(SLA_TYPE_PREFIX)
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper()
+    return enum_value(detail["__typename"].removeprefix(SLA_TYPE_PREFIX))
+
+
+def enum_value(name: str) -> str:
+    """Name a union member as the enum value it stands for, e.g. MS_TEAMS_MESSAGE."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).upper()
+
+
+# The query aliases fields that two entry types name alike but type differently.
+ENTRY_FIELD_ALIASES = {
+    "chatText": "text",
+    "slaPreviousStatus": "previousStatus",
+    "slaNextStatus": "nextStatus",
+    "discussionMessageType": "type",
+}
+
+# Merged thread messages hold no text of their own. Notes keep their text, since
+# include_internal_notes decides whether they sync.
+MESSAGE_BODY_FIELDS = {
+    "CHAT": ("text",),
+    "CUSTOM": ("components",),
+    "DISCORD_MESSAGE": ("markdownContent",),
+    "EMAIL": ("textContent",),
+    "HELP_CENTER_AI_CONVERSATION_MESSAGE": ("markdown",),
+    "MS_TEAMS_MESSAGE": ("text",),
+    "SLACK_MESSAGE": ("text",),
+    "SLACK_REPLY": ("text",),
+    "THREAD_DISCUSSION_MESSAGE": ("text",),
+}
+
+
+def thread_event_rows(
+    thread: dict[str, Any], *, message_bodies: bool = True
+) -> list[dict[str, Any]]:
+    edges = thread["timelineEntries"]["edges"]
+    return [
+        thread_event_row(edge["node"], message_bodies=message_bodies) for edge in edges
+    ]
+
+
+def thread_event_row(
+    node: dict[str, Any], *, message_bodies: bool = True
+) -> dict[str, Any]:
+    entry = node["entry"]
+    actor_type, actor_id = split_actor(node["actor"])
+    entry_type = enum_value(entry["__typename"].removesuffix("Entry"))
+    fields = {
+        ENTRY_FIELD_ALIASES.get(key, key): _iso_times(value)
+        for key, value in entry.items()
+        if key != "__typename"
+    }
+    if not message_bodies:
+        fields.update(dict.fromkeys(MESSAGE_BODY_FIELDS.get(entry_type, ()), None))
+    return {
+        "id": node["id"],
+        "thread_id": node["threadId"],
+        "customer_id": node["customerId"],
+        "occurred_at": node["timestamp"]["iso8601"],
+        "entry_type": entry_type,
+        "actor_type": actor_type,
+        "actor_id": actor_id,
+        "entry": fields,
+    }
+
+
+def split_actor(actor: dict[str, str]) -> tuple[str, str | None]:
+    actor_id = next((v for k, v in actor.items() if k != "__typename"), None)
+    return actor["__typename"].removesuffix("Actor"), actor_id
+
+
+def _iso_times(value: object) -> object:
+    if isinstance(value, dict):
+        if value.keys() == {"iso8601"}:
+            return value["iso8601"]
+        return {key: _iso_times(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_iso_times(item) for item in value]
+    return value
+
+
+def thread_label_rows(thread: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "thread_id": thread["id"],
+            "label_type_id": label["labelType"]["id"],
+            "label_type_name": label["labelType"]["name"],
+            "label_id": label["id"],
+            "added_at": label["createdAt"]["iso8601"],
+        }
+        for label in thread["labels"]
+    ]
+
+
+def removed_thread_label_keys(thread: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keys of the labels the thread's timeline shows removed and not added back.
+
+    A removal moves the thread's `updatedAt`, so the read that finds the change also
+    reads its timeline entry, and no state is kept per thread.
+    """
+    current = {label["labelType"]["id"] for label in thread["labels"]}
+    removed = {
+        label["labelType"]["id"]
+        for edge in thread["timelineEntries"]["edges"]
+        if edge["node"]["entry"]["__typename"] == "ThreadLabelsChangedEntry"
+        for label in edge["node"]["entry"]["previousLabels"]
+    }
+    return [
+        {"thread_id": thread["id"], "label_type_id": label_type_id}
+        for label_type_id in sorted(removed - current)
+    ]
+
+
+def workflow_execution_row(node: dict[str, Any]) -> dict[str, Any]:
+    actor = node["manuallyTriggeredBy"]
+    actor_type, actor_id = (None, None) if actor is None else split_actor(actor)
+    return {
+        "id": node["id"],
+        "workflow_id": node["workflowId"],
+        "triggered_by": node["triggeredBy"],
+        "execution_status": node["executionStatus"],
+        "error_message": node["errorMessage"],
+        "started_at": _time(node["startedAt"]),
+        "completed_at": _time(node["completedAt"]),
+        "execution_duration_ms": node["executionDurationMs"],
+        "entity_type": node["entityType"],
+        "entity_id": node["entityId"],
+        "manually_triggered_by_type": actor_type,
+        "manually_triggered_by_id": actor_id,
+    }
 
 
 def user_row(node: dict[str, Any]) -> dict[str, Any]:
@@ -234,8 +422,123 @@ def user_row(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Every `TimelineEntryType` in Plain's API. Timelines are read with this list, less the
+# content that is turned off, so a type Plain adds later is synced once it is listed.
+ENTRY_TYPES = (
+    "HELP_CENTER_AI_CONVERSATION_MESSAGE",
+    "CHAT",
+    "CUSTOM",
+    "EMAIL",
+    "LINEAR_ISSUE_THREAD_LINK_STATE_TRANSITIONED",
+    "NOTE",
+    "THREAD_ASSIGNMENT_TRANSITIONED",
+    "THREAD_ADDITIONAL_ASSIGNEES_TRANSITIONED",
+    "THREAD_STATUS_TRANSITIONED",
+    "THREAD_PRIORITY_CHANGED",
+    "THREAD_SERVICE_LEVEL_AGREEMENT_POLICY_CHANGED",
+    "THREAD_EVENT",
+    "CUSTOMER_EVENT",
+    "SLACK_MESSAGE",
+    "SLACK_REPLY",
+    "MS_TEAMS_MESSAGE",
+    "MERGED_THREAD_MESSAGE",
+    "DISCORD_MESSAGE",
+    "THREAD_LABELS_CHANGED",
+    "THREAD_DISCUSSION",
+    "THREAD_DISCUSSION_MESSAGE",
+    "THREAD_DISCUSSION_RESOLVED",
+    "SERVICE_LEVEL_AGREEMENT_STATUS_TRANSITIONED",
+    "THREAD_LINK_CREATED",
+    "THREAD_LINK_UPDATED",
+    "THREAD_LINK_DELETED",
+    "THREAD_LINK_TARGET_CREATED",
+    "THREAD_LINK_TARGET_DELETED",
+    "CUSTOMER_SURVEY_REQUESTED",
+)
+
+
+@dataclass(frozen=True)
+class OptionalContent:
+    setting: str
+    description: str
+    entry_types: tuple[str, ...]
+    # Plain returns every entry type to a key with timeline:read. These are checked as
+    # well, so a key whose admin left them out never syncs this content.
+    permissions: tuple[str, ...]
+
+    def enabled(self, config: Config) -> bool:
+        return bool(getattr(config, self.setting))
+
+
+OPTIONAL_CONTENT = (
+    OptionalContent(
+        setting="include_internal_notes",
+        description="internal notes",
+        entry_types=("NOTE",),
+        permissions=("note:read",),
+    ),
+    OptionalContent(
+        setting="include_discussions",
+        description="discussions",
+        entry_types=(
+            "THREAD_DISCUSSION",
+            "THREAD_DISCUSSION_MESSAGE",
+            "THREAD_DISCUSSION_RESOLVED",
+        ),
+        permissions=("threadDiscussion:read", "threadDiscussionMessage:read"),
+    ),
+)
+
+
+def timeline_filters(config: Config) -> dict[str, Any]:
+    """The `ThreadTimelineEntriesFilter` that leaves out content that is turned off."""
+    excluded = {
+        entry_type
+        for content in OPTIONAL_CONTENT
+        if not content.enabled(config)
+        for entry_type in content.entry_types
+    }
+    return {"entryTypes": [t for t in ENTRY_TYPES if t not in excluded]}
+
+
+def granted_permissions(client: Client) -> set[str]:
+    return set(client.execute(queries.MY_PERMISSIONS)["myPermissions"]["permissions"])
+
+
+def unreadable_content(
+    config: Config, granted: set[str]
+) -> list[tuple[OptionalContent, list[str]]]:
+    unreadable = []
+    for content in OPTIONAL_CONTENT:
+        missing = [name for name in content.permissions if name not in granted]
+        if content.enabled(config) and missing:
+            unreadable.append((content, missing))
+    return unreadable
+
+
+def skipped_message(content: OptionalContent, missing: list[str]) -> str:
+    return (
+        f"{content.setting} is on, but the API key lacks {' and '.join(missing)}, "
+        f"so {content.description} are not synced. Grant "
+        f"{'them' if len(missing) > 1 else 'it'} to the key, or turn "
+        f"{content.setting} off."
+    )
+
+
+def readable_content(client: Client, config: Config) -> Config:
+    """Turn off, with a warning, any content the API key lacks permissions for."""
+    if not any(content.enabled(config) for content in OPTIONAL_CONTENT):
+        return config
+    unreadable = unreadable_content(config, granted_permissions(client))
+    for content, missing in unreadable:
+        op.warning(skipped_message(content, missing))
+    return replace(config, **{content.setting: False for content, _ in unreadable})
+
+
 THREADS_PAGE_SIZE = 50
+TIMELINE_PAGE_SIZE = 50
 THREADS_PERMISSION = "thread:read"
+TIMELINE_PERMISSION = "timeline:read"
 # Answering a survey does not move a thread's `updatedAt`, so this window selects
 # threads by when their survey was answered.
 THREADS_CSAT = "threads_csat"
@@ -245,17 +548,82 @@ SORT_BY = {"field": "CREATED_AT", "direction": "ASC"}
 
 
 def threads_spec(config: Config) -> TableSpec:
+    filters = timeline_filters(config)
     return TableSpec(
         table=THREADS,
         query=queries.THREADS,
         to_row=thread_row,
-        permission=THREADS_PERMISSION,
+        permission=(THREADS_PERMISSION, TIMELINE_PERMISSION),
         page_size=THREADS_PAGE_SIZE,
         windows=(THREADS.name, THREADS_CSAT, DELETED_THREADS),
         window_filters={THREADS_CSAT: _answered_between},
         sort_by=SORT_BY,
         filters=_created_filter(config) or None,
+        nested=(
+            NestedTable(
+                THREAD_EVENTS,
+                TimelineRows(message_bodies=config.include_message_bodies),
+                paged=True,
+            ),
+            NestedTable(
+                THREAD_LABELS,
+                thread_label_rows,
+                to_deletes=removed_thread_label_keys,
+            ),
+        ),
+        read_more=TimelineReadBack(filters),
+        variables={"timelineFilters": filters},
     )
+
+
+# Callable dataclasses rather than closures, so two specs built from the same
+# configuration compare equal.
+@dataclass(frozen=True)
+class TimelineRows:
+    message_bodies: bool
+
+    def __call__(self, thread: dict[str, Any]) -> list[dict[str, Any]]:
+        return thread_event_rows(thread, message_bodies=self.message_bodies)
+
+
+@dataclass(frozen=True)
+class TimelineReadBack:
+    # The same filters as the thread's own page, so its cursor carries on.
+    filters: dict[str, Any]
+
+    def __call__(
+        self, client: Client, thread: dict[str, Any], since: datetime | None
+    ) -> Iterator[dict[str, Any]]:
+        # Entries come newest first, so paging stops at the first page that reaches
+        # back before `since`, or at the oldest entry when there is no `since`.
+        timeline = thread["timelineEntries"]
+        if not timeline["pageInfo"]["hasNextPage"] or _reaches(
+            timeline["edges"], since
+        ):
+            return
+        variables = {
+            "threadId": thread["id"],
+            "after": timeline["pageInfo"]["endCursor"],
+            "filters": self.filters,
+        }
+        for nodes, _ in paginate(
+            client,
+            queries.THREAD_TIMELINE,
+            variables,
+            ["thread", "timelineEntries"],
+            TIMELINE_PAGE_SIZE,
+            permission=(THREADS_PERMISSION, TIMELINE_PERMISSION),
+        ):
+            edges = [{"node": node} for node in nodes]
+            yield {**thread, "timelineEntries": {"edges": edges}}
+            if _reaches(edges, since):
+                return
+
+
+def _reaches(edges: list[dict[str, Any]], since: datetime | None) -> bool:
+    if since is None or not edges:
+        return False
+    return datetime.fromisoformat(edges[-1]["node"]["timestamp"]["iso8601"]) < since
 
 
 def _answered_between(start: datetime, end: datetime) -> dict[str, Any]:
@@ -270,6 +638,7 @@ def _created_filter(config: Config) -> dict[str, Any]:
 
 
 CUSTOMER_RECONCILIATION_INTERVAL = timedelta(days=7)
+ACCOUNT_RECONCILIATION_INTERVAL = timedelta(days=1)
 
 
 def tables(config: Config) -> tuple[TableSpec, ...]:
@@ -288,6 +657,10 @@ def tables(config: Config) -> tuple[TableSpec, ...]:
             page_size=100,
             windows=(ACCOUNTS.name,),
             filters={"isDeleted": False},
+            # Plain can erase an account soon after marking it deleted, so it may never
+            # be listed as deleted. Reading every active account finds those.
+            reconcile_every=ACCOUNT_RECONCILIATION_INTERVAL,
+            reconcile_deletes=True,
             resumable=False,
         ),
         TableSpec(
@@ -354,6 +727,51 @@ def sync_users(client: Client) -> None:
     log.info(f"users: {count} rows")
 
 
+# Plain lists only runs that finished inside the filter, ordered by `completedAt` then
+# ID. Neither changes, so a run arrives once with its final status and a saved cursor
+# stays valid. A run can become visible shortly after its `completedAt`; the window's
+# lag and overlap cover that.
+
+WORKFLOW_EXECUTIONS_PERMISSION = "workflowRule:read"
+WORKFLOW_EXECUTIONS_PAGE_SIZE = 100
+
+
+def sync_workflow_executions(
+    client: Client, state: State, save: Checkpointer, *, now: datetime
+) -> None:
+    """Upsert the runs that finished since the previous sync."""
+    run_window(
+        ensure_window(state, WORKFLOW_EXECUTIONS.name),
+        partial(_fetch_workflow_executions, client),
+        _upsert_workflow_executions,
+        save,
+        now=now,
+    )
+
+
+def completed_between(start: datetime, end: datetime) -> dict[str, Any]:
+    return {"completedAt": datetime_filter(start, end)}
+
+
+def _fetch_workflow_executions(
+    client: Client, start: datetime, end: datetime, after: str | None
+) -> Iterator[Page]:
+    return paginate(
+        client,
+        queries.WORKFLOW_EXECUTIONS,
+        {"after": after, "filters": completed_between(start, end)},
+        ["workflowExecutionsForWorkspace"],
+        WORKFLOW_EXECUTIONS_PAGE_SIZE,
+        permission=WORKFLOW_EXECUTIONS_PERMISSION,
+    )
+
+
+def _upsert_workflow_executions(nodes: list[dict[str, Any]]) -> None:
+    for node in nodes:
+        op.upsert(WORKFLOW_EXECUTIONS.name, workflow_execution_row(node))
+    log.info(f"{WORKFLOW_EXECUTIONS.name}: {len(nodes)} rows updated")
+
+
 REQUIRED_PERMISSIONS = {
     "thread:read": "threads",
     "customer:read": "customers",
@@ -364,6 +782,8 @@ REQUIRED_PERMISSIONS = {
     "labelType:read": "label types",
     "tier:read": "tiers",
     "customerSurvey:read": "survey responses",
+    "timeline:read": "thread events",
+    "workflowRule:read": "workflow executions",
 }
 
 
@@ -394,11 +814,42 @@ def configuration_form() -> ConfigurationForm:
             placeholder="2026-01-31",
         )
     )
+    form.add_field(
+        form_field.ToggleField(
+            "include_message_bodies",
+            "Sync message bodies",
+            description=(
+                "Defaults to on. Off keeps messages in thread_events with "
+                "their text empty."
+            ),
+        )
+    )
+    form.add_field(
+        form_field.ToggleField(
+            "include_internal_notes",
+            "Sync internal notes",
+            description="Defaults to off. Needs note:read.",
+        )
+    )
+    form.add_field(
+        form_field.ToggleField(
+            "include_discussions",
+            "Sync discussions",
+            description=(
+                "Defaults to off. Needs threadDiscussion:read and "
+                "threadDiscussionMessage:read."
+            ),
+        )
+    )
     form.add_test(label="Check the API key", func=api_key_works)
     form.add_test(label="Check the API key permissions", func=permissions_present)
     form.add_test(
         label="Check the API key can read deleted threads and customers",
         func=deletions_readable,
+    )
+    form.add_test(
+        label="Check the API key can read the content chosen to sync",
+        func=content_readable,
     )
     return form
 
@@ -415,29 +866,49 @@ def deletions_readable(configuration: dict[str, str]) -> "TestResponse":
     return _outcome(configuration, _check_deletions)
 
 
+def content_readable(configuration: dict[str, str]) -> "TestResponse":
+    return _outcome(configuration, _check_content)
+
+
 def _outcome(
-    configuration: dict[str, str], check: Callable[[Client], str | None]
+    configuration: dict[str, str], check: Callable[[Client, Config], str | None]
 ) -> "TestResponse":
     test = Test()
     try:
-        failure = check(Client(Config.from_configuration(configuration)))
+        config = Config.from_configuration(configuration)
+        failure = check(Client(config), config)
     except (ConfigError, PlainApiError) as error:
         return test.failure(str(error))
     return test.success() if failure is None else test.failure(failure)
 
 
-def _check_api_key(client: Client) -> None:
+def _check_api_key(client: Client, config: Config) -> None:
     client.workspace_id()
 
 
-def _check_deletions(client: Client) -> None:
+def _check_deletions(client: Client, config: Config) -> None:
     for feed in deleted_feeds():
         check_readable(client, feed)
 
 
-def _check_permissions(client: Client) -> str | None:
-    data = client.execute(queries.MY_PERMISSIONS)
-    granted = set(data["myPermissions"]["permissions"])
+def _check_content(client: Client, config: Config) -> str | None:
+    # Fails only this test: a sync with these permissions missing still runs, and
+    # leaves the content out with a warning.
+    if not any(content.enabled(config) for content in OPTIONAL_CONTENT):
+        return None
+    unreadable = unreadable_content(config, granted_permissions(client))
+    if not unreadable:
+        return None
+    return " ".join(
+        [
+            *(skipped_message(content, missing) for content, missing in unreadable),
+            "Syncs still run without it.",
+        ]
+    )
+
+
+def _check_permissions(client: Client, config: Config) -> str | None:
+    granted = granted_permissions(client)
     missing = [
         f"{permission} (needed to sync {REQUIRED_PERMISSIONS[permission]})"
         for permission in sorted(REQUIRED_PERMISSIONS)
@@ -470,6 +941,7 @@ def update(configuration: dict[str, str], state: dict[str, object]) -> None:
         )
     sync_state = stored if stored is not None else State(workspace_id)
     log.info(f"Connected to Plain workspace {workspace_id}")
+    config = readable_content(client, config)
 
     save = Checkpointer(lambda: op.checkpoint(state=sync_state.dump(__version__)))
 
@@ -480,6 +952,7 @@ def update(configuration: dict[str, str], state: dict[str, object]) -> None:
     run_historical_sync(client, sync_state, specs, save, now=datetime.now(UTC))
     # A fresh time: the historical sync can run for hours.
     run_updated_windows(client, sync_state, specs, save, now=datetime.now(UTC))
+    sync_workflow_executions(client, sync_state, save, now=datetime.now(UTC))
     # After the updates, so a row read earlier in this sync is deleted last.
     sync_deleted_accounts(client, save)
     run_delete_windows(client, sync_state, deleted_feeds(), save, now=datetime.now(UTC))
