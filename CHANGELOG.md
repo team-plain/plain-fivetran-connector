@@ -16,6 +16,50 @@ Every release lists any schema changes and any action you need to take. Each che
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-07
+
+Adds thread timelines, thread labels and workflow runs. This is a major release because the API key needs two new permissions, `timeline:read` and `workflowRule:read`, and without either every sync fails.
+
+### Before You Upgrade
+
+1. Add these permissions to the Plain API key the connection uses, before you deploy 2.0.0:
+   - `timeline:read`, required. Without it every sync fails. It must apply to every thread the key can read.
+   - `workflowRule:read`, required. Without it every sync fails.
+   - Only if you turn the settings on: `note:read` for `include_internal_notes`, and `threadDiscussion:read` and `threadDiscussionMessage:read` for `include_discussions`.
+2. Decide whether message text belongs in your warehouse. A 1.x configuration has no `include_message_bodies`, so it is on, and the first 2.0.0 sync writes the text of every message into `thread_events`. To keep it out, turn the setting off before that sync; the README's "Before Upgrading From 1.x" section shows how. Turning it off later does not remove text already synced.
+3. Deploy 2.0.0 with `fivetran deploy`, as described in the README, then run Save & Test.
+4. Expect a longer sync after the upgrade. The first 2.0.0 sync reads every thread again with its whole timeline, to fill `thread_events` and `thread_labels`, then carries on as before. Each 50 timeline entries beyond a thread's first 50 cost one more request, so a large workspace can take hours. `customers` is not read again. The same sync also reads every finished workflow run and every active account.
+
+No existing table, column or primary key changes, and no resync is needed.
+
+### Added
+
+- `thread_events`: one row per entry on a thread's timeline, with the thread, customer, time, entry type, actor, and the entry's own fields as JSON in `entry`. Entries are read whenever their thread is read; later syncs read every entry a changed thread gained since the previous sync.
+- `thread_labels`: one row per label on a thread, keyed on `thread_id` and `label_type_id`, with the label type's name in `label_type_name`. A label removed in Plain is soft deleted when the thread is next read.
+- `workflow_executions`: one row per finished workflow run, synced by `completed_at`. Queued, running and waiting runs are not synced.
+- Three settings that decide what `thread_events` holds:
+  - `include_message_bodies`, on by default. Off keeps messages with their text empty.
+  - `include_internal_notes`, off by default. On needs `note:read`.
+  - `include_discussions`, off by default. On needs `threadDiscussion:read` and `threadDiscussionMessage:read`.
+
+  If a setting is on and the key lacks its permissions, the sync leaves that content out with a warning instead of failing.
+- A fourth Save & Test check, which fails when a content setting is on and the key lacks its permissions.
+- A daily account reconciliation. Plain can erase a deleted account before it lists it as deleted, so once a day a sync reads every active account and, when the sync succeeds, soft deletes each account row it did not read. The first 2.0.0 sync runs it, which also soft deletes accounts erased while 1.x was deployed.
+
+### Changed
+
+- The API key needs `timeline:read` and `workflowRule:read`. Save & Test names them when they are missing.
+- A permission error names every permission the failed request needed.
+
+### Known Limitations
+
+- Some timeline entries do not change a thread's `updated_at`, such as internal notes, edits to existing entries and backdated messages. They arrive the next time the thread changes for another reason, as long as they are among its 50 newest entries or were added since the previous sync. The README lists them.
+- An entry deleted in Plain keeps its row in `thread_events`. Rows in `thread_events` and `thread_labels` are not marked when their thread is deleted; join them to `threads` and filter on `_fivetran_deleted`.
+- Changing a content setting applies to entries read from then on. It does not read history again.
+- Attachment files are not downloaded; `entry` holds attachment IDs only. BCC recipients of emails are not synced.
+- `label_type_name` is the name when the thread was last read, so renaming a label type updates a thread's rows only when that thread next changes.
+- Turning a setting off, redeploying or a soft delete does not erase values already in your warehouse. The README's "Removing Previously Synced Content" section shows how to clean them up.
+
 ## [1.0.0] - 2026-12-03
 
 First public release. Thread label IDs are stored as JSON arrays. If you ran a prerelease that stored them as strings, use Fivetran’s "Resync all historical data" after upgrading to rewrite unchanged threads.

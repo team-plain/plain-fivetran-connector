@@ -11,7 +11,7 @@ from fivetran_connector_sdk import Logging as log
 
 import queries
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 
 DEFAULT_REGION = "uk"
@@ -38,6 +38,9 @@ class Config:
     region: str
     api_url: str
     sync_from: date | None
+    include_message_bodies: bool = True
+    include_internal_notes: bool = False
+    include_discussions: bool = False
 
     @classmethod
     def from_configuration(cls, configuration: dict[str, str]) -> Self:
@@ -58,6 +61,15 @@ class Config:
             region=region,
             api_url=REGION_API_URLS[region],
             sync_from=_parse_sync_from(configuration.get("sync_from", "")),
+            include_message_bodies=_parse_toggle(
+                configuration, "include_message_bodies", default=True
+            ),
+            include_internal_notes=_parse_toggle(
+                configuration, "include_internal_notes", default=False
+            ),
+            include_discussions=_parse_toggle(
+                configuration, "include_discussions", default=False
+            ),
         )
 
 
@@ -69,6 +81,17 @@ def _parse_sync_from(value: str) -> date | None:
     except ValueError:
         # The ValueError repeats the value, so it must not be chained.
         raise ConfigError("sync_from must be an ISO date such as 2026-01-31") from None
+
+
+def _parse_toggle(configuration: dict[str, str], key: str, *, default: bool) -> bool:
+    # A setup form toggle has no default of its own, and `fivetran configuration`
+    # writes an empty value for one left blank.
+    value = configuration.get(key, "").strip().lower()
+    if not value:
+        return default
+    if value not in ("true", "false"):
+        raise ConfigError(f"{key} must be true or false")
+    return value == "true"
 
 
 RATE_PER_MINUTE = 250
@@ -137,6 +160,9 @@ MAX_RETRIES = 6
 MAX_RATE_LIMIT_WAIT = 15 * 60
 MIN_PAGE_SIZE = 10
 
+# A permission, or a tuple of permissions that the request needs all of.
+Permission = str | tuple[str, ...]
+
 
 class PlainApiError(RuntimeError):
     """A failed API call. Messages never contain the API key or response bodies."""
@@ -151,8 +177,9 @@ class AuthenticationError(PlainApiError):
 
 
 class PermissionDeniedError(PlainApiError):
-    def __init__(self, permission: str | None, *, ip_hint: bool = False) -> None:
-        which = "a required" if permission is None else f'"{permission}"'
+    def __init__(self, permission: Permission | None, *, ip_hint: bool = False) -> None:
+        names = (permission,) if isinstance(permission, str) else permission or ()
+        which = " or ".join(f'"{name}"' for name in names) or "a required"
         message = f"Plain denied the request: the API key lacks {which} permission"
         if ip_hint:
             # A bare 403 does not say whether the key or the caller's IP was refused.
@@ -213,7 +240,7 @@ class Client:
         query: str,
         variables: dict[str, Any] | None = None,
         *,
-        permission: str | None = None,
+        permission: Permission | None = None,
     ) -> dict[str, Any]:
         """Run a query and return its data, or raise. Never returns a partial page."""
         variables = variables or {}
@@ -302,7 +329,7 @@ def _quota_count(response: requests.Response, header: str) -> int | None:
         return None
 
 
-def _data(response: requests.Response, permission: str | None) -> dict[str, Any]:
+def _data(response: requests.Response, permission: Permission | None) -> dict[str, Any]:
     status = response.status_code
     if status == 401:
         raise AuthenticationError()
@@ -321,7 +348,9 @@ def _data(response: requests.Response, permission: str | None) -> dict[str, Any]
     return body["data"]
 
 
-def _query_error(errors: list[dict[str, Any]], permission: str | None) -> PlainApiError:
+def _query_error(
+    errors: list[dict[str, Any]], permission: Permission | None
+) -> PlainApiError:
     codes = [(error.get("extensions") or {}).get("code") for error in errors]
     if "UNAUTHENTICATED" in codes:
         return AuthenticationError()
@@ -346,7 +375,7 @@ def paginate(
     path: Sequence[str],
     page_size: int,
     *,
-    permission: str | None = None,
+    permission: Permission | None = None,
 ) -> Iterator[tuple[list[dict[str, Any]], str | None]]:
     """Yield each page's nodes and end cursor; checkpoint with the cursor after use."""
     after = variables.get("after")

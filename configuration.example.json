@@ -1,5 +1,8 @@
 {
   "api_key": "plainApiKey_...",
   "region": "uk",
-  "sync_from": ""
+  "sync_from": "",
+  "include_message_bodies": "true",
+  "include_internal_notes": "false",
+  "include_discussions": "false"
 }
