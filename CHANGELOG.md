@@ -20,7 +20,7 @@ Every release lists any schema changes and any action you need to take. Each che
 
 Documentation only. Existing connections do not need to redeploy.
 
-The [README](README.md) now focuses on setup and upgrades. The [operations guide](docs/operations.md) covers sync behavior, data cleanup, IP allowlisting and key rotation.
+The shorter [README](README.md) brings setup, upgrades, and day-to-day operation into one place.
 
 ## [2.0.0] - 2026-12-07
 
@@ -59,12 +59,12 @@ No existing table, column or primary key changes, and no resync is needed.
 
 ### Known Limitations
 
-- Some timeline entries do not change a thread's `updated_at`, such as internal notes, edits to existing entries and backdated messages. They arrive the next time the thread changes for another reason, as long as they are among its 50 newest entries or were added since the previous sync. The README lists them.
+- Some timeline entries do not change a thread's `updated_at`, such as internal notes, edits to existing entries and backdated messages. They arrive the next time the thread changes for another reason, as long as they are among its 50 newest entries or were added since the previous sync.
 - An entry deleted in Plain keeps its row in `thread_events`. Rows in `thread_events` and `thread_labels` are not marked when their thread is deleted; join them to `threads` and filter on `_fivetran_deleted`.
 - Changing a content setting applies to entries read from then on. It does not read history again.
 - Attachment files are not downloaded; `entry` holds attachment IDs only. BCC recipients of emails are not synced.
 - `label_type_name` is the name when the thread was last read, so renaming a label type updates a thread's rows only when that thread next changes.
-- Turning a setting off, redeploying or a soft delete does not erase values already in your warehouse. The README's "Removing Previously Synced Content" section shows how to clean them up.
+- Turning a setting off, redeploying or a soft delete does not erase values already in your warehouse.
 
 ## [1.0.0] - 2026-12-03
 

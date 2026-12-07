@@ -20,7 +20,9 @@ Sync a Plain workspace to your warehouse using the [Fivetran Connector SDK](http
 | `workflow_executions` | A finished workflow run, with status, duration and associated entity |
 | `users` | A workspace user and their email |
 
-The first sync reads the full timeline of each in-scope thread and can take hours. Later syncs revisit changed threads. Edits on quiet threads and older backdated events can be missed. See [sync behavior and deletions](docs/operations.md#sync-behavior) and the [full schema](connector.py).
+The first sync reads every in-scope thread’s timeline and can take hours. Later syncs read the newest 50 eligible entries on changed threads and page back to the start of the sync window. Edits on quiet threads and older backdated events can be missed. Label names refresh when the thread is read again.
+
+Customers are checked in full weekly, accounts daily, and users on every sync. Thread and customer deletions are tracked from the first sync, subject to Plain’s deletion history. To exclude a deleted parent’s children, join to the parent and filter on `_fivetran_deleted = false`. Individually deleted timeline entries keep their rows. [Full schema](connector.py)
 
 ## Setup
 
@@ -35,7 +37,11 @@ In Plain, open **Settings → Machine users & agents**, add an **API User**, and
 | Assignees and labels | `user:read`, `machineUser:read`, `label:read`, `labelType:read` |
 | Workflow runs | `workflowRule:read` |
 
-Grant `customer:read` for every customer and `timeline:read` for every thread the key can read. For an IP-restricted key, [allow the connection’s outbound addresses](docs/operations.md#ip-allowlist).
+Grant `customer:read` for every customer and `timeline:read` for every thread the key can read.
+
+For an IP-restricted key, allow the addresses under **Edit connection → IPs / Host Names** in Fivetran. Hybrid deployments use the agent’s outbound IP, and local tests use yours. [Fivetran IP addresses](https://fivetran.com/docs/security-and-privacy/ips)
+
+To rotate the key, create another on the same machine user with the same permissions and IP allowlist. Update it in Fivetran, run **Save & Test**, and revoke the old key after a successful sync. Revoke an exposed key immediately.
 
 ### Before upgrading from 1.x
 
@@ -68,18 +74,16 @@ Open the connection from the CLI link, run **Save & Test**, then start the sync.
 | `api_key` | Required | Plain machine-user key |
 | `region` | `uk` | Plain workspace region |
 | `sync_from` | All dates | Earliest thread creation date, inclusive at midnight UTC. Set before the first sync. |
-| `include_message_bodies` | `true` | Include message text. Email subjects and visible recipients remain when off. |
+| `include_message_bodies` | `true` | Include message text. Turning this off does not erase message text already synced to your warehouse. |
 | `include_internal_notes` | `false` | Include note text. Requires `note:read`. |
 | `include_discussions` | `false` | Include discussions. Requires `threadDiscussion:read` and `threadDiscussionMessage:read`. |
 
-An enabled option with missing note or discussion permissions fails its setup check. A running sync warns and skips that content. Changing a setting applies to future reads. Attachment files and BCC recipients are excluded. [Fields retained by each setting](docs/operations.md#thread-event-content) · [Example configuration](configuration.example.json)
+With message bodies off, email subjects and visible recipients, attachment IDs, custom entry titles, and thread and customer event content remain. Internal notes keep their text when enabled. Attachment files and BCC recipients are excluded.
 
-### Removing previously synced content
-
-Turning a setting off leaves previously delivered content in the warehouse. Follow the [cleanup procedure and Snowflake verification query](docs/operations.md#removing-previously-synced-content) to remove it.
+Missing note or discussion permissions fail the corresponding setup check. A running sync warns and skips that content. Enabling it or restoring permission applies to future reads without a historical backfill. [Example configuration](configuration.example.json)
 
 ## Local development
 
 Run `python .github/tests/smoke.py` for a credential-free test with a temporary DuckDB warehouse. To debug against your workspace, run `python connector.py` with your local `configuration.json`. The SDK writes to `files/warehouse.db`.
 
-[Key rotation](docs/operations.md#key-rotation) · [Report a security issue](SECURITY.md)
+[Report a security issue](SECURITY.md)
